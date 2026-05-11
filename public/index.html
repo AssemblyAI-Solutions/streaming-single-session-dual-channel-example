@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Notion · Dual-channel single-session streaming</title>
+    <style>
+      :root {
+        --bg: #0e1116;
+        --panel: #161b22;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #7d8590;
+        --mic: #3fb950;
+        --sys: #58a6ff;
+        --mix: #d29922;
+        --sil: #484f58;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .container { max-width: 920px; margin: 0 auto; padding: 24px; }
+      h1 { font-size: 18px; margin: 0 0 4px; }
+      .sub { color: var(--muted); margin-bottom: 20px; font-size: 13px; }
+      .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+      .row { display: flex; gap: 12px; align-items: center; }
+      button { background: #238636; color: white; border: 0; padding: 8px 14px; border-radius: 6px; cursor: pointer; font: inherit; }
+      button:disabled { background: #2a2f36; color: #6e7681; cursor: not-allowed; }
+      button.danger { background: #da3633; }
+      .status { color: var(--muted); margin-left: auto; }
+      .channels { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+      .ch { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 10px; }
+      .ch-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-weight: 600; }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--sil); }
+      .dot.active.mic { background: var(--mic); box-shadow: 0 0 8px var(--mic); }
+      .dot.active.sys { background: var(--sys); box-shadow: 0 0 8px var(--sys); }
+      .level-track { background: #0a0d11; height: 8px; border-radius: 4px; overflow: hidden; }
+      .level { height: 100%; width: 0%; transition: width 60ms linear; }
+      .level.mic { background: var(--mic); }
+      .level.sys { background: var(--sys); }
+      .stats { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin-top: 10px; }
+      .transcript { height: 360px; overflow-y: auto; padding: 8px; background: #0d1117; border: 1px solid var(--border); border-radius: 6px; }
+      .turn { padding: 4px 0; border-bottom: 1px dashed #21262d; }
+      .turn-meta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+      .turn-mic .turn-meta { color: var(--mic); }
+      .turn-system .turn-meta { color: var(--sys); }
+      .turn-mixed .turn-meta { color: var(--mix); }
+      .turn-silent .turn-meta { color: var(--sil); }
+      .partial { color: var(--muted); font-style: italic; padding: 6px 0; min-height: 22px; }
+      .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <h1>Notion · single AAI session, per-channel diarization</h1>
+      <div class="sub">One Universal-3 Pro streaming session. Mic + system audio gated by per-channel <strong>Silero VAD</strong>. Mixed only during true overlap. Turns attributed to source channel via timeline lookup. Diarization speakers prefixed with their source channel.</div>
+
+      <div class="panel">
+        <div class="row">
+          <button id="start">Start capture</button>
+          <button id="stop" class="danger" disabled>Stop</button>
+          <div class="status" id="status">idle</div>
+        </div>
+        <div class="hint">When the screen-share picker opens, choose any window/tab and <strong>check "Share audio"</strong> at the bottom of the dialog — otherwise no system audio is captured.</div>
+
+        <div class="channels">
+          <div class="ch">
+            <div class="ch-head"><span class="dot mic" id="mic-activity"></span> microphone</div>
+            <div class="level-track"><div class="level mic" id="mic-level"></div></div>
+          </div>
+          <div class="ch">
+            <div class="ch-head"><span class="dot sys" id="sys-activity"></span> system audio</div>
+            <div class="level-track"><div class="level sys" id="sys-level"></div></div>
+          </div>
+        </div>
+
+        <div class="stats" id="stats">frames: 0</div>
+      </div>
+
+      <div class="panel">
+        <div class="row"><strong>Live transcript</strong></div>
+        <div class="partial" id="partial"></div>
+        <div class="transcript" id="transcript"></div>
+      </div>
+    </div>
+
+    <!--
+      Load onnxruntime-web (UMD → window.ort) and the Silero VAD UMD bundle
+      (window.vad) before app.js. The VAD bundle calls `ort` from the window
+      global to set up its inference session.
+    -->
+    <script src="/vendor/ort/ort.min.js"></script>
+    <script src="/vendor/vad/bundle.min.js"></script>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,20 @@
+{
+  "name": "streaming-single-session-dual-channel-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Single AssemblyAI streaming session with per-channel diarization for mic + system audio",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@ricky0123/vad-web": "^0.0.30",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "onnxruntime-web": "^1.25.1"
+  }
+}
