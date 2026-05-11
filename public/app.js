@@ -1,6 +1,6 @@
-// Notion dual-channel streaming PoC.
+// Dual-channel single-session streaming PoC.
 //
-// Architecture:
+// Architecture (airtight-no-mixing variant):
 //   - Capture mic via getUserMedia, system audio via getDisplayMedia.
 //   - AudioContext at 16 kHz so the browser handles high-quality resampling.
 //   - For each channel:
@@ -8,31 +8,53 @@
 //       * A separate Silero VAD (MicVAD from @ricky0123/vad-web) consumes the
 //         same MediaStream and, via onFrameProcessed, gives us a stream of
 //         per-Silero-frame speech probabilities (32 ms windows for v5).
-//   - The main thread keeps a running "is-speaking" flag per channel that
-//     thresholds the latest Silero probability (with a short hangover).
-//   - For each paired 50 ms slot we choose:
-//        mic-only  → forward mic PCM
-//        sys-only  → forward system PCM
-//        both      → mix (sum/2) and forward, tag slot as "mixed"
-//        neither   → forward silence (keeps audio-time aligned to wall-clock)
-//   - Timeline of {startMs, endMs, source} maps AAI's word/turn timestamps
-//     back to the source channel.
-//   - Diarization labels are prefixed with the channel: "mic:A", "sys:B",
-//     "mix:A" — makes the demo legible.
+//   - For each paired 50 ms slot we choose ONE channel and forward its PCM
+//     unchanged — never a mix. AAI only ever sees clean single-source audio,
+//     so its streaming diarization never has to separate overlapping voices.
+//        mic-only           → forward mic
+//        sys-only           → forward system
+//        both active        → forward whichever channel has the higher
+//                             Silero probability, with stickiness so we
+//                             don't flap mid-word
+//        neither            → silence (keeps audio-time = wall-clock)
+//   - Timeline of {startMs, endMs, source ∈ {mic, system, silent}} maps
+//     AAI's word timestamps back to the source channel. Every word lands
+//     in a slot that physically contained only that channel's audio, so
+//     attribution is correct by construction.
+//   - Tradeoff vs the mixing variant: during true simultaneous speech, the
+//     loser channel's content is dropped. Diarization quality on what we
+//     keep is maximal.
 
+import { decideSource } from '/decide-source.js';
+
+// ===== Audio pipeline =====
 const SAMPLE_RATE = 16000;
-const FRAME_SAMPLES = 800; // 50 ms
+const FRAME_SAMPLES = 800; // 50 ms at 16 kHz
 
-// VAD tuning. Silero v5's own internal speech-start threshold defaults to 0.5
-// but its speech-end threshold is 0.35 — between-word probability dips often
-// sit in that 0.35–0.5 band. Using 0.35 here keeps us latched-on across the
-// natural inter-word valleys.
+// ===== VAD tuning =====
+// Silero v5's own internal speech-start threshold defaults to 0.5 but its
+// speech-end threshold is 0.35 — between-word probability dips often sit in
+// that 0.35–0.5 band. Using 0.35 keeps us latched across natural inter-word
+// valleys.
 const SILERO_PROB_THRESHOLD = 0.35;
-
-// Hangover has to outlast Silero's own redemption window (~8 * 32 ms = 256 ms)
-// AND cover normal mid-sentence pauses. 600 ms keeps us latched across pauses
-// between words while still releasing fast enough on real turn ends.
+// Hangover has to outlast Silero's redemption window (~8 * 32 ms = 256 ms)
+// AND cover normal mid-sentence pauses. 600 ms keeps us latched across
+// pauses between words while still releasing on real turn ends.
 const SILERO_HANGOVER_MS = 600;
+
+// ===== Slot picker =====
+// When both channels are simultaneously active, the picker stays on the
+// current channel unless the other's Silero probability beats it by this
+// margin. Hysteresis prevents mid-word flapping.
+const STICKINESS = 0.15;
+
+// ===== Operational =====
+const DRAIN_INTERVAL_MS = 20;    // how often we pair + forward queued frames
+const MAX_DRIFT = 10;            // either queue may lead the other by N frames before we trim (= 500 ms)
+const WATCHDOG_MS = 3000;        // when to surface "no audio / no VAD" warnings
+const TIMELINE_TRIM_AT = 4000;   // entries — start trimming above this
+const TIMELINE_TRIM_KEEP = 2000; // entries retained on trim (most-recent)
+const TOKEN_EXPIRES_S = 600;     // AAI temp token TTL we request
 
 const els = {
   start: document.getElementById('start'),
@@ -83,17 +105,22 @@ let timeline = [];
 let sentSamples = 0;
 
 let pairTimer = null;
-let stats = { mic: 0, system: 0, mixed: 0, silent: 0 };
+let stats = { mic: 0, system: 0, silent: 0 };
+
+// The slot picker's memory: which channel we forwarded most recently.
+// Threaded through `decideSource` along with STICKINESS to produce the
+// hysteresis behavior during overlap. See public/decide-source.js.
+let currentChannel = null;
 
 function setStatus(msg) { els.status.textContent = msg; }
 
 function updateStats() {
-  const total = stats.mic + stats.system + stats.mixed + stats.silent || 1;
+  const total = stats.mic + stats.system + stats.silent || 1;
   const pct = (n) => ((n / total) * 100).toFixed(0) + '%';
   const micP = channelState.mic.lastSpeechProb.toFixed(2);
   const sysP = channelState.system.lastSpeechProb.toFixed(2);
   els.stats.textContent =
-    `frames: ${total} | mic ${pct(stats.mic)} · sys ${pct(stats.system)} · mixed ${pct(stats.mixed)} · silent ${pct(stats.silent)}` +
+    `frames: ${total} | mic ${pct(stats.mic)} · sys ${pct(stats.system)} · silent ${pct(stats.silent)}` +
     ` | VAD prob mic=${micP} sys=${sysP} | now: ${lastDecision}`;
 }
 
@@ -105,7 +132,7 @@ function paintLevel(meter, db) {
 }
 
 async function fetchTempToken() {
-  const r = await fetch('/api/token?expires_in_seconds=600');
+  const r = await fetch(`/api/token?expires_in_seconds=${TOKEN_EXPIRES_S}`);
   if (!r.ok) {
     const t = await r.text();
     throw new Error(`token endpoint failed: ${r.status} ${t}`);
@@ -259,9 +286,9 @@ async function start() {
     makeChannelVad(systemStream, 'system'),
   ]);
 
-  pairTimer = setInterval(drainPairs, 20);
+  pairTimer = setInterval(drainPairs, DRAIN_INTERVAL_MS);
 
-  // After 3 s of streaming, sanity-check that both pipelines are actually live.
+  // After WATCHDOG_MS of streaming, sanity-check that both pipelines are actually live.
   // A common gotcha: user shared a screen with no audio playing (or didn't
   // check "Share audio"), so the sys track is silent. Another: Silero never
   // produces a non-zero probability, which means we're double-sourcing the
@@ -276,46 +303,46 @@ async function start() {
       console.warn('watchdog:', issues);
       setStatus('warn: ' + issues.join(' | '));
     }
-  }, 3000);
+  }, WATCHDOG_MS);
 
   setStatus('streaming…');
 }
 
 function drainPairs() {
   while (micQueue.length && sysQueue.length) {
-    const m = micQueue.shift();
-    const s = sysQueue.shift();
-    forwardSlot(m, s);
+    forwardSlot(micQueue.shift(), sysQueue.shift());
   }
-  const MAX_DRIFT = 10;
-  if (micQueue.length > sysQueue.length + MAX_DRIFT) {
-    micQueue.splice(0, micQueue.length - sysQueue.length - MAX_DRIFT);
-  } else if (sysQueue.length > micQueue.length + MAX_DRIFT) {
-    sysQueue.splice(0, sysQueue.length - micQueue.length - MAX_DRIFT);
+  // If one worklet's queue is racing ahead of the other (shouldn't happen
+  // in normal operation — they run in lockstep), trim the leader so we
+  // don't accumulate unbounded latency. This silently drops audio, so log
+  // a warning the first time it fires per session.
+  const drift = micQueue.length - sysQueue.length;
+  if (drift > MAX_DRIFT) {
+    console.warn(`drainPairs: mic queue ahead by ${drift} frames — trimming ${drift - MAX_DRIFT}`);
+    micQueue.splice(0, drift - MAX_DRIFT);
+  } else if (-drift > MAX_DRIFT) {
+    console.warn(`drainPairs: sys queue ahead by ${-drift} frames — trimming ${-drift - MAX_DRIFT}`);
+    sysQueue.splice(0, -drift - MAX_DRIFT);
   }
 }
 
 function forwardSlot(mic, sys) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
-  const micActive = isChannelActive('mic');
-  const sysActive = isChannelActive('system');
+  const source = decideSource({
+    micActive: isChannelActive('mic'),
+    sysActive: isChannelActive('system'),
+    micProb: channelState.mic.lastSpeechProb,
+    sysProb: channelState.system.lastSpeechProb,
+    currentChannel,
+    stickiness: STICKINESS,
+  });
+  if (source !== 'silent') currentChannel = source;
 
   let pcm;
-  let source;
-  if (micActive && sysActive) {
-    pcm = mixInt16(new Int16Array(mic.pcm), new Int16Array(sys.pcm));
-    source = 'mixed';
-  } else if (micActive) {
-    pcm = new Int16Array(mic.pcm);
-    source = 'mic';
-  } else if (sysActive) {
-    pcm = new Int16Array(sys.pcm);
-    source = 'system';
-  } else {
-    pcm = new Int16Array(FRAME_SAMPLES);
-    source = 'silent';
-  }
+  if (source === 'mic') pcm = new Int16Array(mic.pcm);
+  else if (source === 'system') pcm = new Int16Array(sys.pcm);
+  else pcm = new Int16Array(FRAME_SAMPLES); // silence
 
   const startMs = (sentSamples * 1000) / SAMPLE_RATE;
   sentSamples += FRAME_SAMPLES;
@@ -326,19 +353,10 @@ function forwardSlot(mic, sys) {
 
   ws.send(pcm.buffer);
 
-  if (timeline.length > 4000) timeline.splice(0, 2000);
-  updateStats();
-}
-
-function mixInt16(a, b) {
-  const out = new Int16Array(a.length);
-  for (let i = 0; i < a.length; i++) {
-    let v = (a[i] + b[i]) >> 1;
-    if (v > 32767) v = 32767;
-    else if (v < -32768) v = -32768;
-    out[i] = v;
+  if (timeline.length > TIMELINE_TRIM_AT) {
+    timeline.splice(0, TIMELINE_TRIM_AT - TIMELINE_TRIM_KEEP);
   }
-  return out;
+  updateStats();
 }
 
 function openAaiSocket(token) {
@@ -387,7 +405,7 @@ function lookupSource(audioMs) {
 }
 
 function dominantSourceForTurn(turn) {
-  const counts = { mic: 0, system: 0, mixed: 0, silent: 0 };
+  const counts = { mic: 0, system: 0, silent: 0 };
   const words = Array.isArray(turn.words) ? turn.words : [];
   if (words.length === 0) {
     const t = typeof turn.audio_start === 'number' ? turn.audio_start : null;
@@ -404,10 +422,11 @@ function dominantSourceForTurn(turn) {
   for (const k of Object.keys(counts)) {
     if (counts[k] > bestCount) { bestCount = counts[k]; best = k; }
   }
+  // Words almost never land in silent slots, but if a majority did (clock
+  // drift?), fall back to whichever non-silent source had the most words.
   if (best === 'silent') {
-    const nonSilent = Object.entries(counts).filter(([k]) => k !== 'silent');
-    nonSilent.sort((a, b) => b[1] - a[1]);
-    if (nonSilent[0] && nonSilent[0][1] > 0) best = nonSilent[0][0];
+    if (counts.mic >= counts.system && counts.mic > 0) best = 'mic';
+    else if (counts.system > 0) best = 'system';
   }
   return best;
 }
@@ -416,31 +435,19 @@ function shortSourcePrefix(s) {
   switch (s) {
     case 'mic': return 'mic';
     case 'system': return 'sys';
-    case 'mixed': return 'mix';
     case 'silent': return 'sil';
     default: return '?';
   }
 }
 
-// AAI's per-word objects carry a `speaker` letter (A/B/C/...) when speaker_labels=true.
-// We want each rendered label to read like "mic:A" / "sys:B" so the demo's
-// channel→speaker grouping is visible at a glance.
-function buildSpeakerLabels(turn, dominantSource) {
-  const words = Array.isArray(turn.words) ? turn.words : [];
-  const labels = new Set();
-  for (const w of words) {
-    if (!w.speaker) continue;
-    // Prefer the source channel of the slot the word actually fell in,
-    // so a "mixed" turn that's mostly sys still labels its sys-side words "sys:X".
-    const mid = (w.start + w.end) / 2;
-    const src = lookupSource(mid) || dominantSource;
-    labels.add(`${shortSourcePrefix(src)}:${w.speaker}`);
-  }
-  if (labels.size > 0) return Array.from(labels).join(',');
-  if (turn.speaker) return `${shortSourcePrefix(dominantSource)}:${turn.speaker}`;
-  return `${shortSourcePrefix(dominantSource)}:—`;
-}
-
+// Walk the turn's words[], grouping consecutive words that share the same
+// (channel, AAI speaker letter) into segments. Each segment renders inline
+// with its own colored prefix so a channel switch inside a turn is visible:
+//
+//   [sys:B] And I might be able to do one that might be fun. [mic:B] That
+//   should be fine. [sys:B] We have a little bit of time.
+//
+// rather than collapsing to one combined label.
 function renderTurn(turn) {
   const text = turn.transcript || '';
   if (!turn.end_of_turn) {
@@ -450,22 +457,58 @@ function renderTurn(turn) {
   els.partial.textContent = '';
   if (!text.trim()) return;
 
-  const source = dominantSourceForTurn(turn);
-  const speakerLabel = buildSpeakerLabels(turn, source);
-
+  const dominantSource = dominantSourceForTurn(turn);
   const row = document.createElement('div');
-  row.className = `turn turn-${source}`;
+  row.className = `turn turn-${dominantSource}`;
 
-  const meta = document.createElement('span');
-  meta.className = 'turn-meta';
-  meta.textContent = `[${speakerLabel}]`;
+  const words = Array.isArray(turn.words) ? turn.words : [];
 
-  const body = document.createElement('span');
-  body.className = 'turn-text';
-  body.textContent = ' ' + text;
+  if (words.length === 0) {
+    // No word-level data — fall back to a single label for the turn.
+    const meta = document.createElement('span');
+    meta.className = 'turn-meta';
+    meta.textContent = `[${shortSourcePrefix(dominantSource)}:${turn.speaker || '—'}] `;
+    const body = document.createElement('span');
+    body.className = 'turn-text';
+    body.textContent = text;
+    row.appendChild(meta);
+    row.appendChild(body);
+  } else {
+    const groups = [];
+    let current = null;
+    for (const w of words) {
+      const mid = (w.start + w.end) / 2;
+      const src = lookupSource(mid) || dominantSource;
+      const speaker = w.speaker || '—';
+      const key = `${src}:${speaker}`;
+      if (!current || current.key !== key) {
+        if (current) groups.push(current);
+        current = { src, speaker, key, words: [], debug: [] };
+      }
+      current.words.push(w.text || '');
+      current.debug.push(`${w.text || ''}@${Math.round(mid)}ms→${src}`);
+    }
+    if (current) groups.push(current);
 
-  row.appendChild(meta);
-  row.appendChild(body);
+    for (const g of groups) {
+      const seg = document.createElement('span');
+      seg.className = `seg seg-${g.src}`;
+      seg.title = g.debug.join('\n'); // Hover-to-debug per-word source mapping.
+
+      const meta = document.createElement('span');
+      meta.className = 'seg-meta';
+      meta.textContent = `[${shortSourcePrefix(g.src)}:${g.speaker}] `;
+
+      const body = document.createElement('span');
+      body.className = 'seg-text';
+      body.textContent = g.words.join(' ') + ' ';
+
+      seg.appendChild(meta);
+      seg.appendChild(body);
+      row.appendChild(seg);
+    }
+  }
+
   els.transcript.appendChild(row);
   els.transcript.scrollTop = els.transcript.scrollHeight;
 }
@@ -502,7 +545,8 @@ async function stop() {
   sysQueue = [];
   timeline = [];
   sentSamples = 0;
-  stats = { mic: 0, system: 0, mixed: 0, silent: 0 };
+  stats = { mic: 0, system: 0, silent: 0 };
+  currentChannel = null;
   channelState.mic = { lastSpeechProb: 0, maxProbSeen: 0, hangoverUntil: 0, isSpeaking: false, maxRmsDb: -140, vadStream: null };
   channelState.system = { lastSpeechProb: 0, maxProbSeen: 0, hangoverUntil: 0, isSpeaking: false, maxRmsDb: -140, vadStream: null };
 

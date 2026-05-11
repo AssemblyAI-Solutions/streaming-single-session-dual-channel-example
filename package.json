@@ -6,7 +6,8 @@
   "description": "Single AssemblyAI streaming session with per-channel diarization for mic + system audio",
   "scripts": {
     "dev": "node server.js",
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test 'test/*.test.js'"
   },
   "engines": {
     "node": ">=18"

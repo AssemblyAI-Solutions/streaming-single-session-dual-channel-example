@@ -16,9 +16,10 @@ The naive options aren't great:
 |---|---|---|---|
 | One session per channel | Yes (trivially) | Best | **2 ×** |
 | Mix both channels to mono, one session | No — speakers from mic and system are blended | Degraded by acoustic mismatch | 1 × |
-| Open/close session based on VAD | Partial | **Broken** — diarization needs continuous embeddings across the whole session |  ≤ 1 × |
+| Open/close session based on VAD | Partial | **Broken** — diarization needs continuous embeddings across the whole session | ≤ 1 × |
+| **VAD-gated channel switching, no mixing** *(this repo)* | **Yes — by construction from the client-side timeline** | **AAI only ever sees clean single-source audio** | **1 ×** |
 
-This repo demonstrates a fourth option that gets per-channel diarization *and* a single billed session *and* preserves diarization quality.
+This repo demonstrates the fourth option. The tradeoff: during true simultaneous speech, the losing channel's content is dropped for that window. In return, AssemblyAI's diarization model never has to separate overlapping voices from a mono mix — which it doesn't do well — so every word it produces is attributable to a single physical source.
 
 ---
 
@@ -29,11 +30,13 @@ This repo demonstrates a fourth option that gets per-channel diarization *and* a
 ```
 mic talking, system quiet     →  send mic's 50 ms PCM frame
 system talking, mic quiet     →  send system's 50 ms PCM frame
-both talking at once          →  send (mic + system) / 2 as a mixed frame
+both talking at once          →  send whichever channel has the higher
+                                  Silero probability — with hysteresis so
+                                  we don't flap mid-word
 both silent                   →  send 50 ms of silence
 ```
 
-So the single mono stream going to AAI is a **time-domain quilt** of whichever source was relevant. AAI transcribes and diarizes it like one continuous conversation. The model never sees mixed audio except during real overlap — most of the time it sees clean single-source audio.
+So the single mono stream going to AAI is a **time-domain quilt** of whichever source was active. AAI transcribes and diarizes it like one continuous conversation. The model **never** sees mixed audio — every 50 ms slot contains exactly one physical source, even during overlap.
 
 As frames are sent, the client also records a local timeline: *"from session-time 1200 ms to 1250 ms I sent mic, 1250 to 1300 I sent system, …"*
 
@@ -66,7 +69,7 @@ audio        └─→ cloned MediaStream   ─→ Silero VAD ─→ "is this sp
                                                        timeline lookup           │
                                               (word's audioMs → source channel)  │
                                                                                  ▼
-                                                  rendered: [mic:A] / [sys:B] / [mix:A]
+                                                  rendered: [mic:A] / [sys:B]
 ```
 
 ### Why the clone?
@@ -134,23 +137,35 @@ Silero v5 runs in its own AudioWorklet under the shared AudioContext, executing 
 
 ### 5. The switcher
 
-Every 20 ms, a drain loop pairs the most recent mic and system PCM frames and decides:
+Every 20 ms, a drain loop pairs the most recent mic and system PCM frames and asks the pure decision function (`public/decide-source.js`) which channel to forward:
 
 ```js
-const micActive = isChannelActive('mic');
-const sysActive = isChannelActive('system');
+const source = decideSource({
+  micActive: isChannelActive('mic'),
+  sysActive: isChannelActive('system'),
+  micProb:   channelState.mic.lastSpeechProb,
+  sysProb:   channelState.system.lastSpeechProb,
+  currentChannel,        // who we sent most recently
+  stickiness: 0.15,      // hysteresis margin
+});
 
-if (micActive && sysActive) { pcm = mixInt16(mic.pcm, sys.pcm); source = 'mixed'; }
-else if (micActive)         { pcm = mic.pcm;                    source = 'mic'; }
-else if (sysActive)         { pcm = sys.pcm;                    source = 'system'; }
-else                        { pcm = silence;                    source = 'silent'; }
+let pcm;
+if (source === 'mic')         pcm = mic.pcm;
+else if (source === 'system') pcm = sys.pcm;
+else                          pcm = silence;  // both inactive
 
 timeline.push({ startMs, endMs, source });
 sentSamples += FRAME_SAMPLES;
 ws.send(pcm.buffer);
 ```
 
-The mix is a sum-then-halve (`(a + b) >> 1`) which avoids clipping at the cost of 6 dB attenuation — diarization tolerates attenuation much better than hard clipping.
+`decideSource` is a pure function — easy to unit-test in isolation, and it stays small enough to read at a glance:
+
+- exactly one channel active → forward that channel
+- both inactive → silence
+- both active → stay on `currentChannel` unless the *other* channel's Silero probability beats it by `stickiness` (0.15 by default)
+
+The hysteresis is what prevents flapping mid-word when two probabilities cross by tiny margins. Without it, a single sentence with a quick affirmation in the middle would alternate slots 10× and the audio sent to AAI would be chopped to bits.
 
 Silence is sent (rather than skipping the slot) so the AAI session's audio-time stays glued to wall-clock. That makes the timeline → channel lookup a simple binary search on monotonic ranges.
 
@@ -172,7 +187,15 @@ The temp token is fetched from the local backend (`/api/token`) so the AssemblyA
 
 ### 7. Attribution
 
-When a `Turn` message arrives with `words[]`, we walk each word, take the midpoint of its `start`/`end` timestamps, binary-search the timeline for the matching slot, and emit a label like `mic:A` or `sys:B`. A turn that bridges a channel switch shows multiple labels, e.g. `[sys:C, mix:B, mic:B]`, which is exactly the cross-channel evidence the demo is meant to expose.
+When a `Turn` message arrives with `words[]`, we walk each word, take the midpoint of its `start`/`end` timestamps, binary-search the timeline for the matching slot, and emit a label like `mic:A` or `sys:B`. Consecutive words that share the same `{channel, AAI-speaker-letter}` pair collapse into one inline segment with one prefix; the prefix re-appears as soon as either changes mid-turn. A turn that bridges a channel switch renders like this:
+
+```
+[sys:B] And I might be able to do one that might be fun. [mic:B] That should be fine. [sys:B] We have a little bit of time.
+```
+
+Crucially, **the channel prefix comes from our timeline, not from AAI**. AAI's streaming diarization sometimes reuses the same letter across what are clearly different speakers (especially for short interjections); the client-side channel timeline is the authoritative source for "which physical microphone was this word captured by." Even when AAI assigns the same letter to mic and system speech, the rendering stays correct.
+
+Hover any segment to see the per-word debug — `word@audioMs→source` — for verifying attribution.
 
 ---
 
@@ -187,6 +210,14 @@ npm run dev                # http://localhost:3000
 ```
 
 Open Chrome (this *will not* work in Safari or on mobile — see "Caveats" below), click **Start capture**, grant mic permission, then in the screen-share picker choose any tab or window with audio and **check the "Share audio" box**. Talk, play audio in the shared tab, watch the transcript.
+
+### Tests
+
+```bash
+npm test
+```
+
+Runs the unit tests for `decideSource` using Node's built-in test runner (no extra deps). Covers all branches of the slot-picker including the hysteresis boundary.
 
 ### Required env vars
 
@@ -205,13 +236,16 @@ Open Chrome (this *will not* work in Safari or on mobile — see "Caveats" below
 | `public/index.html` | UI: start/stop, per-channel level + activity dots, stats line (live VAD probabilities + current routing decision), transcript. |
 | `public/app.js` | Capture, AudioContext setup, framing-worklet wiring, Silero per channel, pairing/switching loop, AAI WebSocket, timeline → channel attribution, rendering. |
 | `public/channel-processor.js` | `AudioWorkletProcessor` that frames a mono input into 50 ms Int16 PCM windows and posts them to the main thread. |
+| `public/decide-source.js` | Pure function: `(activity flags + probabilities + current channel) → 'mic' \| 'system' \| 'silent'`. Isolated for testability. |
+| `test/decide-source.test.js` | Unit tests for the slot picker — all branches plus the hysteresis boundary. |
 
 ---
 
 ## Caveats and known limits
 
 - **Browser support: desktop Chromium only.** Requires `getDisplayMedia({ audio: true })`, which is missing on iOS Safari entirely and lacks system-audio support on Android browsers.
-- **Echo bleed.** If the shared tab is also playing through the user's speakers and the mic picks it up, both VADs trigger simultaneously → switcher routes to `mixed`. Mitigation: wear headphones, or implement an adaptive echo canceller against the system stream. The current `echoCancellation: true` on the mic handles the *playback* path but not acoustic spill from external speakers.
+- **Overlap content loss is the design tradeoff.** During true simultaneous speech the picker forwards only the higher-probability channel — the other channel's words for that window are not sent to AAI. In typical meetings this affects brief affirmations ("yeah", "mm-hmm") and very rarely lasts more than a second. If completeness during overlap matters more than diarization quality, replace `decideSource` with a mixing strategy and accept the diarization degradation.
+- **Echo bleed.** If the shared tab is also playing through the user's speakers and the mic picks it up, the mic VAD may trigger from echo even when the local user isn't speaking. The picker will still pick one channel, and the system speaker (with the stronger underlying signal) usually wins. Cleanest mitigation: wear headphones, or implement an adaptive echo canceller using the system stream as reference. The current `echoCancellation: true` on the mic handles the *playback* path but not acoustic spill from external speakers.
 - **VAD startup lag.** Silero needs to load (~15 MB cold: ORT WASM + v5 model) before VAD is functional. If the user starts speaking in the first 1–2 seconds, the first words may not be routed correctly. The watchdog (3 s after start) warns if VAD or audio is still silent.
 - **Streaming diarization assigns single letters (A/B/C/…)** without prior knowledge that mic-side and system-side speakers are disjoint. We prefix the letter with the channel (`mic:A`, `sys:B`) at render time so labels are unambiguous even if AAI reuses a letter across channels.
 - **Mobile / native.** The technique transfers to native cleanly — ReplayKit on iOS, `MediaProjection` + `AudioPlaybackCapture` on Android — but the web app itself is desktop-only.

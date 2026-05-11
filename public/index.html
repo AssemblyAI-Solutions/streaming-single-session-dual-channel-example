@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Notion · Dual-channel single-session streaming</title>
+    <title>Dual-channel single-session streaming</title>
     <style>
       :root {
         --bg: #0e1116;
@@ -13,7 +13,6 @@
         --muted: #7d8590;
         --mic: #3fb950;
         --sys: #58a6ff;
-        --mix: #d29922;
         --sil: #484f58;
       }
       * { box-sizing: border-box; }
@@ -43,16 +42,21 @@
       .turn-meta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
       .turn-mic .turn-meta { color: var(--mic); }
       .turn-system .turn-meta { color: var(--sys); }
-      .turn-mixed .turn-meta { color: var(--mix); }
       .turn-silent .turn-meta { color: var(--sil); }
+      .seg { margin-right: 4px; }
+      .seg-meta { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+      .seg-mic    .seg-meta { color: var(--mic); }
+      .seg-system .seg-meta { color: var(--sys); }
+      .seg-silent .seg-meta { color: var(--sil); }
+      .seg-text { color: var(--text); }
       .partial { color: var(--muted); font-style: italic; padding: 6px 0; min-height: 22px; }
       .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
     </style>
   </head>
   <body>
     <div class="container">
-      <h1>Notion · single AAI session, per-channel diarization</h1>
-      <div class="sub">One Universal-3 Pro streaming session. Mic + system audio gated by per-channel <strong>Silero VAD</strong>. Mixed only during true overlap. Turns attributed to source channel via timeline lookup. Diarization speakers prefixed with their source channel.</div>
+      <h1>Single AAI session · per-channel diarization</h1>
+      <div class="sub">One Universal-3 Pro streaming session. Mic + system audio gated by per-channel <strong>Silero VAD</strong>. During overlap the switcher picks the higher-probability channel — <strong>no mixing</strong>, so AAI only ever diarizes clean single-source audio. Turns attributed to source channel via timeline lookup.</div>
 
       <div class="panel">
         <div class="row">
