@@ -43,5 +43,5 @@ app.get('/api/token', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Notion dual-channel POC running at http://localhost:${PORT}`);
+  console.log(`Dual-channel single-session streaming PoC running at http://localhost:${PORT}`);
 });
